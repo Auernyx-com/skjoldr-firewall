@@ -1,5 +1,8 @@
 # Changelog
 
+## Unreleased
+- Security: removed `.github/workflows/summary.yml` (GitHub's "Summarize new issues" starter workflow). Any GitHub user could open an issue, the AI summary of it was pasted unquoted into a shell command, so a prompt-injected issue could run commands on the Actions runner (token scope: issues:write, models:read, contents:read; no repository secrets stored). The workflow never ran and no issue was ever opened; it was disabled on GitHub on 2026-12-21 before this removal.
+
 ## v1.0.1 - Documentation & Structure Update
 - Rebuilt README.md for clarity and professionalism
 - Added roadmap.md
