@@ -111,17 +111,25 @@ a normal user can edit, so the service uses a root-owned copy in
 `/usr/local/libexec/skjoldr`, not this checkout:
 
 ```
-sha256sum SkjoldrCLI.py    # the version you reviewed
-pkexec bash "$PWD/linux/install-boot-service.sh" <that sha256>
+# <commit> = the commit you reviewed, not whatever is on disk now
+git show <commit>:linux/install-boot-service.sh | sha256sum
+git show <commit>:SkjoldrCLI.py | sha256sum
+
+pkexec bash -c 't=$(mktemp) && cat "$1" >"$t" && echo "$2  $t" | sha256sum -c && bash "$t" "$3" "$4"' _ \
+  "$PWD/linux/install-boot-service.sh" <installer sha256> "$PWD/SkjoldrCLI.py" <CLI sha256>
 ```
 
-- Changes to the checkout do not reach the boot service until you run this again.
+- Both files are copied to root-owned files, checked, and only then used, so an
+  edit made after your review stops the install.
+- **On a new machine, first run `apply --profile conservative` from the
+  checkout.** That saves the original firewall settings where `reset` and
+  `unlock` look for them. If the boot service goes first, only the root copy
+  has them, and the checkout would back up the already hardened firewall.
+- Changes to the checkout do not reach the boot service until you install again.
 - The root copy keeps its own `skjoldr-snapshots/` and never reads the one in
-  the checkout. Both see a lockdown through the `skjoldr-lockdown` policy, which
-  firewalld itself holds.
-- Run `apply --profile reset`, `restore` and `unlock` from the checkout. The root
-  copy's own backup is taken when the service first runs, not before Skjoldr was
-  first used.
+  the checkout. Run `reset`, `restore` and `unlock` from the checkout.
+- A lockdown's policy is held by firewalld, not by a file. The boot service
+  never removes it or reopens a locked zone.
 
 ### Lockdown Mode (Linux port only — no Windows equivalent)
 
