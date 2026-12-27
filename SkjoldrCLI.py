@@ -837,10 +837,10 @@ def invoke_lockdown() -> None:
             old = {k: old[k] for k in ("links_up", "radios_on", "guessed") if k in old}
             state.update(old)
         elif old:
+            recorded = True  # a released record says nothing about this lockdown
             state.update(old)
             # Panic mode found on a retry is our own, not the user's.
             state.setdefault("panic_mode", False)
-        recorded = bool(old)
         state["links_up"] = sorted({*old.get("links_up", []), *links_up})
         state["radios_on"] = sorted({*old.get("radios_on", []), *radios_on})
         write_lockdown_state(state)

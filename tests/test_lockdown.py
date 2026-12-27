@@ -457,7 +457,25 @@ def unsaved_lockdown_can_be_finished(b):
     check({"d0", "w0"} <= b.links_up(), "a link stayed down")
 
 
-SCENARIOS = [partial_unlock_leaves_no_old_record, unsaved_lockdown_can_be_finished,
+def unsaved_lockdown_after_partial_unlock_can_be_finished(b):
+    """The record left by the unlock must not pass for one of this lockdown."""
+    b.like_citadel()
+    before = b.firewall()
+    b.cli("lockdown")
+    b.cli("unlock", ok=False, error="unlock_incomplete", RFKILL_FAIL="1")
+    tmp = b.root / "skjoldr-snapshots/lockdown-state.tmp"
+    tmp.mkdir()
+    b.cli("lockdown", ok=False, error="lockdown_incomplete")
+    tmp.rmdir()
+    b.cli("lockdown")
+    b.cli("unlock")
+    check(b.firewall() == before, f"firewall changed: {before} -> {b.firewall()}")
+    check(set(b.radios().values()) == {"unblocked"}, "a radio stayed off")
+    check({"d0", "w0"} <= b.links_up(), "a link stayed down")
+
+
+SCENARIOS = [unsaved_lockdown_after_partial_unlock_can_be_finished,
+             partial_unlock_leaves_no_old_record, unsaved_lockdown_can_be_finished,
              retry_does_not_mistake_its_own_panic_mode, untouched_empty_zone_is_not_reset,
              unlock_without_state_can_be_rerun,
              radios_go_off_before_firewalld_is_needed, failed_unlock_does_not_block_apply,
