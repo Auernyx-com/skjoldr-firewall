@@ -162,6 +162,9 @@ ports fortress leaves open. Lockdown is the actual hard stop:
   a reboot while locked logs the refusal instead of showing a failed service.
   Only `unlock` opens the box. After a reboot the lockdown policy still holds,
   but panic mode is gone (as are the old connections).
+- **Unused zones stay open.** Lockdown closes the zones in use plus the default
+  zone. If a connection is tied to some other zone and only comes up after a
+  reboot while locked, that zone still accepts what its own rules allow.
 - Every lockdown/unlock event is appended to `skjoldr-snapshots/lockdown-events.log`.
 - **Caveat:** this also cuts off whatever invoked it — an SSH session, or an
   agent that needs its own network access (e.g. Claude Code reaching its API)

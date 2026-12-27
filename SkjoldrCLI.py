@@ -826,13 +826,21 @@ def invoke_lockdown() -> None:
              "at": datetime.now(timezone.utc).isoformat(), "firewall": None}
     fc = None
     zones_saved = False
+    recorded = False
 
     def save_links_and_radios() -> None:
+        nonlocal recorded
         old = read_lockdown_state() or {}
-        state.update(old)
-        if old:
+        if old.get("released"):
+            # That lockdown is over. Only what its unlock could not bring back
+            # still counts; the firewall and panic mode are read afresh.
+            old = {k: old[k] for k in ("links_up", "radios_on", "guessed") if k in old}
+            state.update(old)
+        elif old:
+            state.update(old)
             # Panic mode found on a retry is our own, not the user's.
             state.setdefault("panic_mode", False)
+        recorded = bool(old)
         state["links_up"] = sorted({*old.get("links_up", []), *links_up})
         state["radios_on"] = sorted({*old.get("radios_on", []), *radios_on})
         write_lockdown_state(state)
@@ -850,6 +858,11 @@ def invoke_lockdown() -> None:
         panic = bool(fc.queryPanicMode())
         if "panic_mode" not in state:
             state["panic_mode"] = panic
+            if not recorded and lockdown_policy_present(fc):
+                # An earlier try locked the box but could not save. Panic mode is
+                # its own, and what was on before is unknown: assume everything.
+                state.update(panic_mode=False, guessed=True, radios_on=list(LOCKDOWN_RADIOS),
+                             links_up=[link["ifname"] for link in list_links()])
             if "save_state" not in failures:
                 step("save_panic_state", lambda: write_lockdown_state(state))
         if not panic:
@@ -858,7 +871,7 @@ def invoke_lockdown() -> None:
     def save_firewall() -> None:
         nonlocal zones, zones_saved
         zones = sorted({*zones, *get_active_zones(fc)})
-        if lockdown_policy_present(fc):
+        if lockdown_policy_present(fc) and not lockdown_left_zones_alone(_config(fc)):
             # Already locked: what is there now is not the state to go back to.
             zones_saved = state["firewall"] is not None
             known = {z["name"] for z in (state["firewall"] or {}).get("zones", [])}
@@ -967,7 +980,8 @@ def invoke_unlock(fc) -> None:
     # Firewall first, traffic last. If any of this raises, panic mode and the
     # radios stay as they are and the state file is kept, so unlock can be rerun.
     restored = {}
-    if has_policy and firewall:
+    zones_locked = has_policy and not lockdown_left_zones_alone(_config(fc))
+    if zones_locked and firewall:
         for z in firewall["zones"]:
             apply_zone_settings(fc, z["name"], z["target"], z["services"],
                                  [tuple(p.split("/")) for p in z["ports"]],
@@ -976,7 +990,7 @@ def invoke_unlock(fc) -> None:
                                  forward_ports=z["forward_ports"])
             restored[z["name"]] = "pre_lockdown_state"
         set_log_denied(fc, firewall["log_denied"])
-    elif has_policy and not lockdown_left_zones_alone(_config(fc)):
+    elif zones_locked:
         # Nothing recorded. Reset only zones that are really locked, active or
         # not; fortress and denied-packet logging stay, being the tighter side.
         backed_up = {p.stem.removeprefix("auto-backup-") for p in SNAPSHOT_DIR.glob("auto-backup-*.json")}
@@ -1046,6 +1060,14 @@ def invoke_unlock(fc) -> None:
         failures["event_log"] = str(e)
         result["unlocked"] = False
     if failures:
+        # The lockdown is over: keep only what a rerun still has to bring back,
+        # so a later lockdown can't take this record for the current settings.
+        state.update(released=True, firewall=None, links_up=sorted(errors),
+                     radios_on=[r for r in state["radios_on"] if f"radio:{r}" in failures])
+        try:
+            write_lockdown_state(state)
+        except OSError as e:
+            failures["save_state"] = str(e)
         raise SkjoldrError(
             "unlock_incomplete",
             "Firewall restored, but not everything came back (rerun `unlock`, as root for links). "

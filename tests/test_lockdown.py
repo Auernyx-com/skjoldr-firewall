@@ -418,7 +418,47 @@ def unlock_without_state_can_be_rerun(b):
     check(b.radios()["wlan"] == "unblocked" and {"d0", "w0"} <= b.links_up(), "rerun did not finish")
 
 
-SCENARIOS = [retry_does_not_mistake_its_own_panic_mode, untouched_empty_zone_is_not_reset,
+def partial_unlock_leaves_no_old_record(b):
+    """What changed after an incomplete unlock must survive the next lockdown."""
+    b.like_citadel()
+    snaps = b.root / "skjoldr-snapshots"
+    b.cli("lockdown")
+    b.cli("unlock", ok=False, error="unlock_incomplete", IP_DENY="1")  # links refused
+    b.radios(wlan="unblocked", bluetooth="blocked")
+    out("firewall-cmd", "--permanent", f"--zone={ZONE}", "--add-port=9999/tcp")
+    out("firewall-cmd", "--reload")
+    before = b.firewall()
+    check("9999" in before[0] and before[3] == "no", "setup")
+    (snaps / "lockdown-state.tmp").mkdir()  # nothing can be saved
+    b.cli("lockdown", ok=False, error="lockdown_incomplete")
+    (snaps / "lockdown-state.tmp").rmdir()
+    b.cli("unlock", ok=False, error="unlock_incomplete", IP_DENY="1")
+    check(b.firewall()[0] == before[0], f"newer rule lost: {b.firewall()[0]}")
+    b.radios(wlan="unblocked", bluetooth="blocked")
+    b.cli("lockdown")
+    b.cli("unlock")
+    check(b.firewall() == before, f"firewall changed: {before} -> {b.firewall()}")
+    check(b.radios()["bluetooth"] == "blocked", "unlock switched on a radio that was off")
+    check({"d0", "w0"} <= b.links_up(), "a link the first unlock missed did not come back")
+
+
+def unsaved_lockdown_can_be_finished(b):
+    b.like_citadel()
+    before = b.firewall()
+    tmp = b.root / "skjoldr-snapshots/lockdown-state.tmp"
+    tmp.mkdir()
+    b.cli("lockdown", ok=False, error="lockdown_incomplete")
+    tmp.rmdir()
+    b.cli("lockdown")
+    check(PRINTER not in b.firewall()[0], "zone still open after the retry")
+    b.cli("unlock")
+    check(b.firewall() == before, f"firewall changed: {before} -> {b.firewall()}")
+    check(set(b.radios().values()) == {"unblocked"}, "a radio stayed off")
+    check({"d0", "w0"} <= b.links_up(), "a link stayed down")
+
+
+SCENARIOS = [partial_unlock_leaves_no_old_record, unsaved_lockdown_can_be_finished,
+             retry_does_not_mistake_its_own_panic_mode, untouched_empty_zone_is_not_reset,
              unlock_without_state_can_be_rerun,
              radios_go_off_before_firewalld_is_needed, failed_unlock_does_not_block_apply,
              unsaved_state_keeps_the_rules, manual_panic_mode_is_not_a_lockdown,
