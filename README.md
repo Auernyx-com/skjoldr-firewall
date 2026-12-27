@@ -103,6 +103,34 @@ ACL — verify that holds on any new box before assuming it.
 - Snapshots are schema-tagged `v1-linux`, so a Windows snapshot can never be
   fed into `restore` here or vice versa — refused by construction
 
+### Boot service (Linux port only)
+
+`linux/install-boot-service.sh` installs `skjoldr-boot-apply.service`, which
+reapplies the conservative profile at every boot. Root must never run a script
+a normal user can edit, so the service uses a root-owned copy in
+`/usr/local/libexec/skjoldr`, not this checkout:
+
+```
+# <commit> = the commit you reviewed, not whatever is on disk now
+git show <commit>:linux/install-boot-service.sh | sha256sum
+git show <commit>:SkjoldrCLI.py | sha256sum
+
+pkexec bash -c 't=$(mktemp) && cat "$1" >"$t" && echo "$2  $t" | sha256sum -c && bash "$t" "$3" "$4"' _ \
+  "$PWD/linux/install-boot-service.sh" <installer sha256> "$PWD/SkjoldrCLI.py" <CLI sha256>
+```
+
+- Both files are copied to root-owned files, checked, and only then used, so an
+  edit made after your review stops the install.
+- **On a new machine, first run `apply --profile conservative` from the
+  checkout.** That saves the original firewall settings where `reset` and
+  `unlock` look for them. If the boot service goes first, only the root copy
+  has them, and the checkout would back up the already hardened firewall.
+- Changes to the checkout do not reach the boot service until you install again.
+- The root copy keeps its own `skjoldr-snapshots/` and never reads the one in
+  the checkout. Run `reset`, `restore` and `unlock` from the checkout.
+- A lockdown's policy is held by firewalld, not by a file. The boot service
+  never removes it or reopens a locked zone.
+
 ### Lockdown Mode (Linux port only — no Windows equivalent)
 
 Two extra verbs not present in `SkjoldrCLI.ps1`, added to answer a real gap:

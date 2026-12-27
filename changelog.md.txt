@@ -6,6 +6,7 @@
 - Fix (Linux): `unlock` restores the state from just before `lockdown` (custom rules, denied-packet logging, fortress if it was on). Before, it went back to the first-ever backup and turned logging off. Links and radios that were off stay off.
 - Change (Linux): `apply` and `restore` are refused with `locked_down` during a lockdown; `unlock` with no lockdown active returns `not_locked_down` and changes nothing.
 - Added (Linux): `status` reports `locked_down` and `panic_mode`; `tests/test_lockdown.py` tests all of this in an isolated sandbox.
+- Security (Linux): added `linux/install-boot-service.sh`. The boot service ran `SkjoldrCLI.py` as root straight from a checkout the desktop user can edit, so anything running as that user could become root at the next boot. The script installs a root-owned copy in `/usr/local/libexec/skjoldr` (installer and CLI both pinned by SHA-256) and points `skjoldr-boot-apply.service` at it, with `/home` hidden from the service.
 - Security: removed `.github/workflows/summary.yml` (GitHub's "Summarize new issues" starter workflow). Any GitHub user could open an issue, the AI summary of it was pasted unquoted into a shell command, so a prompt-injected issue could run commands on the Actions runner (token scope: issues:write, models:read, contents:read; no repository secrets stored). The workflow never ran and no issue was ever opened; it was disabled on GitHub on 2026-12-21 before this removal.
 
 ## v1.0.1 - Documentation & Structure Update
