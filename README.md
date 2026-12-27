@@ -103,6 +103,26 @@ ACL — verify that holds on any new box before assuming it.
 - Snapshots are schema-tagged `v1-linux`, so a Windows snapshot can never be
   fed into `restore` here or vice versa — refused by construction
 
+### Boot service (Linux port only)
+
+`linux/install-boot-service.sh` installs `skjoldr-boot-apply.service`, which
+reapplies the conservative profile at every boot. Root must never run a script
+a normal user can edit, so the service uses a root-owned copy in
+`/usr/local/libexec/skjoldr`, not this checkout:
+
+```
+sha256sum SkjoldrCLI.py    # the version you reviewed
+pkexec bash "$PWD/linux/install-boot-service.sh" <that sha256>
+```
+
+- Changes to the checkout do not reach the boot service until you run this again.
+- The root copy keeps its own `skjoldr-snapshots/` and never reads the one in
+  the checkout. Both see a lockdown through the `skjoldr-lockdown` policy, which
+  firewalld itself holds.
+- Run `apply --profile reset`, `restore` and `unlock` from the checkout. The root
+  copy's own backup is taken when the service first runs, not before Skjoldr was
+  first used.
+
 ### Lockdown Mode (Linux port only — no Windows equivalent)
 
 Two extra verbs not present in `SkjoldrCLI.ps1`, added to answer a real gap:
