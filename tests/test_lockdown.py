@@ -375,7 +375,48 @@ def every_zone_is_closed_and_comes_back(b):
     check(out(*show) == before, "work zone not restored")
 
 
-SCENARIOS = [radios_go_off_before_firewalld_is_needed, failed_unlock_does_not_block_apply,
+def retry_does_not_mistake_its_own_panic_mode(b):
+    b.like_citadel()
+    b.cli("lockdown")
+    state = b.root / "skjoldr-snapshots/lockdown-state.json"
+    s = json.loads(state.read_text())
+    # As left by a first try that got panic mode on, then failed.
+    s["firewall"] = None
+    s.pop("panic_mode", None)
+    state.write_text(json.dumps(s))
+    out("firewall-cmd", "--permanent", "--delete-policy=skjoldr-lockdown")
+    out("firewall-cmd", "--reload")
+    b.cli("lockdown")
+    b.cli("unlock")
+    check(out("firewall-cmd", "--query-panic") == "no", "unlocked, but panic mode is still on")
+
+
+def untouched_empty_zone_is_not_reset(b):
+    """An already empty DROP zone looks locked, but lockdown never touched it."""
+    b.cli("apply", "--profile", "conservative")
+    for s in ("dhcpv6-client", "samba-client"):
+        out("firewall-cmd", "--permanent", f"--zone={ZONE}", f"--remove-service={s}")
+    out("firewall-cmd", "--reload")
+    before = b.firewall()[0]
+    (b.root / "skjoldr-snapshots/lockdown-state.tmp").mkdir()
+    b.cli("lockdown", ok=False, error="lockdown_incomplete")
+    b.cli("lockdown", ok=False, error="lockdown_incomplete")
+    b.cli("unlock")
+    check(b.firewall()[0] == before, f"zone was reopened: {b.firewall()[0]}")
+
+
+def unlock_without_state_can_be_rerun(b):
+    b.like_citadel()
+    b.cli("lockdown")
+    (b.root / "skjoldr-snapshots/lockdown-state.json").unlink()
+    b.cli("unlock", ok=False, error="unlock_incomplete", RFKILL_FAIL="1")
+    b.cli("unlock")
+    check(b.radios()["wlan"] == "unblocked" and {"d0", "w0"} <= b.links_up(), "rerun did not finish")
+
+
+SCENARIOS = [retry_does_not_mistake_its_own_panic_mode, untouched_empty_zone_is_not_reset,
+             unlock_without_state_can_be_rerun,
+             radios_go_off_before_firewalld_is_needed, failed_unlock_does_not_block_apply,
              unsaved_state_keeps_the_rules, manual_panic_mode_is_not_a_lockdown,
              every_zone_is_closed_and_comes_back,
              open_connection_is_cut_without_root, policy_still_blocks_after_firewalld_restart,

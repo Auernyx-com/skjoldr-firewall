@@ -135,6 +135,9 @@ SNAPSHOT_SCHEMA = "v1-linux"
 FORTRESS_POLICY_NAME = "skjoldr-fortress"
 LOCKDOWN_POLICY_NAME = "skjoldr-lockdown"
 LOCKDOWN_POLICY_PRIORITY = -100  # below the default -1, so it is always evaluated before fortress
+# Description put on the policy when lockdown could not save the zones and so
+# left them alone. It lives in firewalld because the state file may be missing.
+ZONES_UNTOUCHED = "skjoldr: zones not locked"
 BLOCK_TARGET = "DROP"  # silent discard — matches Windows "Block", not %%REJECT%%
 ESSENTIAL_OUTBOUND_SERVICES = ["dns", "https", "ntp"]
 MAC_RE = re.compile(r"[0-9a-f]{2}(:[0-9a-f]{2}){5}")
@@ -732,6 +735,11 @@ def is_locked_down(fc) -> bool:
     return lockdown_policy_present(fc) or (LOCKDOWN_STATE.exists() and bool(fc.queryPanicMode()))
 
 
+def lockdown_left_zones_alone(cfg) -> bool:
+    policy = cfg.getPolicyByName(LOCKDOWN_POLICY_NAME).getSettings()
+    return policy.getDescription() == ZONES_UNTOUCHED
+
+
 def refuse_if_locked_down(fc) -> None:
     """apply/restore would loosen a lockdown piece by piece. Only unlock may."""
     if is_locked_down(fc):
@@ -819,6 +827,9 @@ def invoke_lockdown() -> None:
     def save_links_and_radios() -> None:
         old = read_lockdown_state() or {}
         state.update(old)
+        if old:
+            # Panic mode found on a retry is our own, not the user's.
+            state.setdefault("panic_mode", False)
         state["links_up"] = sorted({*old.get("links_up", []), *links_up})
         state["radios_on"] = sorted({*old.get("radios_on", []), *radios_on})
         write_lockdown_state(state)
@@ -833,9 +844,12 @@ def invoke_lockdown() -> None:
         fc = client
 
     def panic_on() -> None:
-        nonlocal panic_before
-        panic_before = bool(fc.queryPanicMode())
-        if not panic_before:
+        panic = bool(fc.queryPanicMode())
+        if "panic_mode" not in state:
+            state["panic_mode"] = panic
+            if "save_state" not in failures:
+                step("save_panic_state", lambda: write_lockdown_state(state))
+        if not panic:
             fc.enablePanicMode()
 
     def save_firewall() -> None:
@@ -847,11 +861,9 @@ def invoke_lockdown() -> None:
             known = {z["name"] for z in (state["firewall"] or {}).get("zones", [])}
             zones = [z for z in zones if z in known]
             return
-        old = state["firewall"] or {}
         state["firewall"] = {
             "zones": [get_permanent_zone_data(fc, z) for z in zones],
             "log_denied": fc.getLogDenied(),
-            "panic_mode": old.get("panic_mode", panic_before),
         }
         write_lockdown_state(state)
         zones_saved = True
@@ -876,13 +888,15 @@ def invoke_lockdown() -> None:
         settings.setEgressZones(["ANY"])
         settings.setTarget(BLOCK_TARGET)
         settings.setPriority(LOCKDOWN_POLICY_PRIORITY)
-        if LOCKDOWN_POLICY_NAME in cfg.getPolicyNames():
+        exists = LOCKDOWN_POLICY_NAME in cfg.getPolicyNames()
+        if not zones_saved and (not exists or lockdown_left_zones_alone(cfg)):
+            settings.setDescription(ZONES_UNTOUCHED)
+        if exists:
             cfg.getPolicyByName(LOCKDOWN_POLICY_NAME).update(settings)
         else:
             cfg.addPolicy(LOCKDOWN_POLICY_NAME, settings)
         fc.reload()
 
-    panic_before = False
     step("save_state", save_links_and_radios)
     step("firewalld", connect)
     if fc is not None:
@@ -890,8 +904,8 @@ def invoke_lockdown() -> None:
         if "save_state" not in failures:
             step("save_firewall_state", save_firewall)
         # Policy first: is_locked_down and unlock rely on that order.
-        step("policy_and_zones", lambda: (add_policy(), lock_zones()))
-        step("log_denied", lambda: set_log_denied(fc, "all"))
+        step("policy_and_zones", lambda: (
+            add_policy(), set_log_denied(fc, "all"), lock_zones()))
 
     result = {
         "locked_down": not failures,
@@ -959,7 +973,7 @@ def invoke_unlock(fc) -> None:
                                  forward_ports=z["forward_ports"])
             restored[z["name"]] = "pre_lockdown_state"
         set_log_denied(fc, firewall["log_denied"])
-    elif has_policy:
+    elif has_policy and not lockdown_left_zones_alone(_config(fc)):
         # Nothing recorded. Reset only zones that are really locked, active or
         # not; fortress and denied-packet logging stay, being the tighter side.
         backed_up = {p.stem.removeprefix("auto-backup-") for p in SNAPSHOT_DIR.glob("auto-backup-*.json")}
@@ -968,21 +982,32 @@ def invoke_unlock(fc) -> None:
             if zone_is_locked(get_permanent_zone_data(fc, zone)):
                 restored[zone] = reset_zone(fc, zone)
 
+    if state is None:
+        # Removing the policy removes the last sign of a lockdown, so leave a
+        # record for a rerun in case the radios or links fail below.
+        state = {"skjoldr_lockdown_state": SNAPSHOT_SCHEMA, "firewall": None, "guessed": True,
+                 "links_up": [link["ifname"] for link in list_links()],
+                 "radios_on": list(LOCKDOWN_RADIOS)}
+        try:
+            write_lockdown_state(state)
+        except OSError:
+            pass  # an unwritable folder must not keep the box locked
+
     cfg = _config(fc)
     if LOCKDOWN_POLICY_NAME in cfg.getPolicyNames():
         cfg.getPolicyByName(LOCKDOWN_POLICY_NAME).remove()
     fc.reload()
-    if fc.queryPanicMode() and not (firewall and firewall["panic_mode"]):
+    if fc.queryPanicMode() and not state.get("panic_mode"):
         fc.disablePanicMode()
 
     failures: dict[str, str] = {}
     # Radios before links: a wifi link can't come up while its radio is blocked.
-    rfkill_results = set_radios("unblock", state["radios_on"] if state else LOCKDOWN_RADIOS, failures)
+    rfkill_results = set_radios("unblock", state["radios_on"], failures)
 
     present = {link["ifname"] for link in list_links()}
     link_results = {}
     errors = {}
-    for ifname in (state["links_up"] if state else sorted(present)):
+    for ifname in state["links_up"]:
         if ifname not in present:
             link_results[ifname] = "no longer present"
             continue
@@ -1002,7 +1027,7 @@ def invoke_unlock(fc) -> None:
         time.sleep(0.2)
     for ifname, err in errors.items():
         link_results[ifname] = f"failed (likely needs root): {err}"
-        if state:  # without a record, it may well have been down before
+        if not state.get("guessed"):  # without a record, it may well have been down before
             failures[f"link:{ifname}"] = err
 
     result = {
@@ -1023,7 +1048,7 @@ def invoke_unlock(fc) -> None:
             "Firewall restored, but not everything came back (rerun `unlock`, as root for links). "
             "Failed: " + "; ".join(f"{k} ({v})" for k, v in failures.items()), result)
 
-    if state:  # keep it as a receipt
+    if LOCKDOWN_STATE.exists():  # keep it as a receipt
         ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
         LOCKDOWN_STATE.rename(SNAPSHOT_DIR / f"lockdown-state-released-{ts}.json")
     write_ok(result)
