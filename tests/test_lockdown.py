@@ -131,7 +131,9 @@ class Box:
                            capture_output=True, text=True, timeout=30, env={**os.environ, **env})
         r = json.loads(p.stdout)
         check(r["ok"] is ok, f"{args}: expected ok={ok}, got {r}")
-        check((p.returncode == 0) is ok, f"{args}: exit code {p.returncode}")
+        # 3 = refused by a lockdown. The boot service accepts it, so nothing else may use it.
+        want = 0 if ok else 3 if r["error_code"] == "locked_down" else 1
+        check(p.returncode == want, f"{args}: exit code {p.returncode}, expected {want}")
         if error:
             check(r["error_code"] == error, f"{args}: expected {error}, got {r}")
         return r.get("data") or {}
@@ -253,6 +255,8 @@ def fortress_comes_back_and_lockdown_wins_over_it(b):
 
 
 def only_unlock_opens(b):
+    unit = (HERE.parent.parent / "linux/install-boot-service.sh").read_text().splitlines()
+    check("SuccessExitStatus=3" in unit, "the boot service does not accept the lockdown refusal")
     b.like_citadel()
     snap = b.cli("export")["snapshot_path"]
     fw = b.firewall()

@@ -157,7 +157,9 @@ ports fortress leaves open. Lockdown is the actual hard stop:
   custom rules survive and a radio or link that was off stays off. Traffic is
   only let through after the firewall is back. Needs no network to run, so
   recovery only requires local terminal access, never a second device.
-- While locked down, `apply` and `restore` are refused with `locked_down`.
+- While locked down, `apply` and `restore` are refused with `locked_down` and
+  exit code 3 (every other error exits 1). The boot service accepts code 3, so
+  a reboot while locked logs the refusal instead of showing a failed service.
   Only `unlock` opens the box. After a reboot the lockdown policy still holds,
   but panic mode is gone (as are the old connections).
 - Every lockdown/unlock event is appended to `skjoldr-snapshots/lockdown-events.log`.

@@ -38,7 +38,8 @@ Lockdown vs fortress — these solve different problems:
   would keep working. Panic mode drops every packet ahead of that check. It
   also drops loopback TCP/UDP, so local services using 127.0.0.1 pause too.
   Panic mode ends at reboot (and so do open connections); the policy stays.
-  While locked down, `apply` and `restore` are refused: only `unlock` opens.
+  While locked down, `apply` and `restore` are refused (exit code 3, every
+  other error is 1): only `unlock` opens.
   Use lockdown when you mean "cut this box off from every network, right now,"
   short of physically pulling power — and unlike pulling power, Feneris keeps
   running and logging throughout (it makes no outbound calls of its own).
@@ -144,6 +145,8 @@ MAC_RE = re.compile(r"[0-9a-f]{2}(:[0-9a-f]{2}){5}")
 LOCKDOWN_RADIOS = ["wifi", "bluetooth"]
 LINK_WAIT_SECONDS = 5
 RFKILL_TYPES = {"wifi": "wlan", "bluetooth": "bluetooth"}  # block name -> name in rfkill --json
+
+EXIT_LOCKED_DOWN = 3  # apply/restore refused by a lockdown; the boot service accepts this code only
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 SNAPSHOT_DIR = SCRIPT_DIR / "skjoldr-snapshots"
@@ -1080,7 +1083,7 @@ def main() -> int:
         return 0
     except SkjoldrError as e:
         write_fail(e.error_code, e.message, e.data)
-        return 1
+        return EXIT_LOCKED_DOWN if e.error_code == "locked_down" else 1
     except Exception as e:  # noqa: BLE001 — mirrors the PS1's top-level catch-all
         write_fail("internal_error", str(e))
         return 1
