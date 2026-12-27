@@ -162,6 +162,11 @@ ports fortress leaves open. Lockdown is the actual hard stop:
   a reboot while locked logs the refusal instead of showing a failed service.
   Only `unlock` opens the box. After a reboot the lockdown policy still holds,
   but panic mode is gone (as are the old connections).
+- **After a reboot while locked, Wi-Fi may reconnect**, because NetworkManager
+  switches it back on. The lockdown policy is then what keeps the box cut off.
+  If you suspect a break-in, leave the machine off or unplugged instead of
+  relying on a reboot: malware can start again at boot, and malware with root
+  can remove the firewall.
 - **Unused zones stay open.** Lockdown closes the zones in use plus the default
   zone. If a connection is tied to some other zone and only comes up after a
   reboot while locked, that zone still accepts what its own rules allow.

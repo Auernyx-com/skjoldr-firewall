@@ -28,7 +28,10 @@ A packet recording on the cable, made outside the VM, showed the locked box stil
 sending: IGMP and ICMPv6 multicast reports while shutting down, and a DHCP request
 and ARP after the boot. The firewall policy does not stop those.
 
-Tried by hand, not in the code: after `lockdown`, also run `nmcli radio wifi off`
+**Accepted, 2026-12-27:** the firewall policy still blocks connections, so this only
+matters if firewalld also fails to start (not tested). README has a note.
+
+Possible extra layer, tried by hand, not in the code: after `lockdown`, also run `nmcli radio wifi off`
 and `nmcli networking off` (allowed without root). The cable link went down, both
 radios stayed blocked after the reboot, and the recording showed no packet sent by
 the VM. `nmcli networking on`, `nmcli radio wifi on` and `unlock` brought back
