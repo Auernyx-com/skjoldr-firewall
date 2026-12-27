@@ -112,17 +112,35 @@ ports fortress leaves open. Lockdown is the actual hard stop:
 
 - **`lockdown`** — `rfkill block` on wifi + bluetooth (hardware/firmware-level;
   no process, port, or protocol can transmit through a blocked radio),
-  best-effort `ip link set down` on every interface, and a firewall policy
-  with **zero** service exceptions (not even dns/https/ntp, unlike fortress).
+  best-effort `ip link set down` on every interface, a firewall policy
+  with **zero** service exceptions (not even dns/https/ntp, unlike fortress),
+  and firewalld's **panic mode**, which drops every packet. Panic mode is what
+  cuts connections that were already open: firewalld accepts those before it
+  looks at any policy. It also drops loopback traffic, so local services that
+  talk over `127.0.0.1` pause until `unlock`.
   Short of pulling power — and unlike pulling power, the host keeps running,
   so anything logging locally (e.g. Feneris) keeps working throughout.
-- **`unlock`** — reverses all three layers. Needs no network to run, so
+  If any layer fails, the rest are still applied and the command returns
+  `"ok": false` with `lockdown_incomplete` and the list of failures. A refused
+  link-down (normal without root) is listed under `links` but is not a failure,
+  because panic mode has already cut that link's traffic.
+- **`unlock`** — puts the firewall, links and radios back as they were just
+  before `lockdown` (recorded in `skjoldr-snapshots/lockdown-state.json`), so
+  custom rules survive and a radio or link that was off stays off. Traffic is
+  only let through after the firewall is back. Needs no network to run, so
   recovery only requires local terminal access, never a second device.
+- While locked down, `apply` and `restore` are refused with `locked_down`.
+  Only `unlock` opens the box. After a reboot the lockdown policy still holds,
+  but panic mode is gone (as are the old connections).
 - Every lockdown/unlock event is appended to `skjoldr-snapshots/lockdown-events.log`.
 - **Caveat:** this also cuts off whatever invoked it — an SSH session, or an
   agent that needs its own network access (e.g. Claude Code reaching its API)
   — has no way to keep working through its own lockdown call. Trigger it
   knowing that, not as a background action.
+- **Testing:** `python3 tests/test_lockdown.py` runs lockdown/unlock against a
+  throwaway firewalld in its own network namespace with a fake `rfkill`. It
+  needs no root and cannot reach the real firewall, links or radios. Real
+  radios, real network cards and NetworkManager are **not** covered by it.
 
 ---
 

@@ -19,8 +19,8 @@ Verbs:
     lockdown                        Hard stop: radio kill (rfkill) + link-down + zero-exception
                                      firewall. Short of pulling power. See "lockdown vs fortress"
                                      below before ever invoking this for real.
-    unlock                          Reverse a lockdown: unblock radios, bring links back up,
-                                     restore firewall to the pre-Skjoldr/conservative baseline.
+    unlock                          Reverse a lockdown: put the firewall, radios and links back
+                                     exactly as they were just before `lockdown` ran.
 
 Lockdown vs fortress — these solve different problems:
   fortress is PORT-based and lets ANY process still reach dns/https/ntp. Most real
@@ -32,6 +32,13 @@ Lockdown vs fortress — these solve different problems:
   (kills the radio itself — no process, port, or protocol can transmit through a
   blocked radio) plus best-effort `ip link set down` on every interface plus a
   firewall policy with NO service exceptions at all (not even dns/https/ntp).
+  It also turns on firewalld's panic mode. The policy alone is not enough:
+  firewalld accepts packets of already-open connections before any policy is
+  consulted, so on a cable without root (link-down refused) a live session
+  would keep working. Panic mode drops every packet ahead of that check. It
+  also drops loopback TCP/UDP, so local services using 127.0.0.1 pause too.
+  Panic mode ends at reboot (and so do open connections); the policy stays.
+  While locked down, `apply` and `restore` are refused: only `unlock` opens.
   Use lockdown when you mean "cut this box off from every network, right now,"
   short of physically pulling power — and unlike pulling power, Feneris keeps
   running and logging throughout (it makes no outbound calls of its own).
@@ -126,14 +133,17 @@ except ImportError:
 SNAPSHOT_SCHEMA = "v1-linux"
 FORTRESS_POLICY_NAME = "skjoldr-fortress"
 LOCKDOWN_POLICY_NAME = "skjoldr-lockdown"
+LOCKDOWN_POLICY_PRIORITY = -100  # below the default -1, so it is always evaluated before fortress
 BLOCK_TARGET = "DROP"  # silent discard — matches Windows "Block", not %%REJECT%%
 ESSENTIAL_OUTBOUND_SERVICES = ["dns", "https", "ntp"]
 MAC_RE = re.compile(r"[0-9a-f]{2}(:[0-9a-f]{2}){5}")
 LOCKDOWN_RADIOS = ["wifi", "bluetooth"]
+RFKILL_TYPES = {"wifi": "wlan", "bluetooth": "bluetooth"}  # block name -> name in rfkill --json
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 SNAPSHOT_DIR = SCRIPT_DIR / "skjoldr-snapshots"
 LOCKDOWN_LOG = SNAPSHOT_DIR / "lockdown-events.log"
+LOCKDOWN_STATE = SNAPSHOT_DIR / "lockdown-state.json"
 
 # ── Arg parsing (mirrors SkjoldrCLI.ps1 exactly) ─────────────────────────────
 
@@ -177,16 +187,20 @@ def write_ok(data: dict) -> None:
     print(json.dumps({"ok": True, "data": data}))
 
 
-def write_fail(error_code: str, message: str) -> None:
+def write_fail(error_code: str, message: str, data: dict | None = None) -> None:
     if use_json:
-        print(json.dumps({"ok": False, "error_code": error_code, "message": message}))
+        payload = {"ok": False, "error_code": error_code, "message": message}
+        if data is not None:
+            payload["data"] = data
+        print(json.dumps(payload))
     else:
         print(f"{error_code}: {message}", file=sys.stderr)
 
 
 class SkjoldrError(Exception):
-    def __init__(self, error_code: str, message: str):
+    def __init__(self, error_code: str, message: str, data: dict | None = None):
         super().__init__(message)
+        self.data = data
         self.error_code = error_code
         self.message = message
 
@@ -208,8 +222,9 @@ def get_active_zones(fc) -> list[str]:
     return list(fc.getActiveZones().keys())
 
 
-def get_zone_data(fc, zone: str) -> dict:
-    s = fc.getZoneSettings(zone)
+def get_zone_data(fc, zone: str, permanent: bool = False) -> dict:
+    s = (_config(fc).getZoneByName(zone).getSettings() if permanent
+         else fc.getZoneSettings(zone))
     return {
         "name": zone,
         "target": s.getTarget(),
@@ -425,6 +440,8 @@ def invoke_status(fc) -> None:
         "zones": zones,
         "log_denied": fc.getLogDenied(),
         "fortress_policy_present": FORTRESS_POLICY_NAME in _config(fc).getPolicyNames(),
+        "locked_down": is_locked_down(fc),
+        "panic_mode": bool(fc.queryPanicMode()),
     })
 
 
@@ -452,6 +469,7 @@ def invoke_export(fc) -> None:
 # ── Verb: apply ──────────────────────────────────────────────────────────────
 
 def invoke_apply(fc) -> None:
+    refuse_if_locked_down(fc)
     if profile != "":
         invoke_apply_profile(fc)
     elif file_arg != "":
@@ -593,6 +611,7 @@ def invoke_restore(fc) -> None:
     if snapshot_arg == "":
         raise SkjoldrError("missing_argument", "restore requires --snapshot <path>")
 
+    refuse_if_locked_down(fc)
     data = import_snapshot(Path(snapshot_arg))
 
     if dry_run:
@@ -656,75 +675,181 @@ def append_lockdown_log(event: dict) -> None:
         f.write(json.dumps(event) + "\n")
 
 
+def link_is_up(link: dict) -> bool:
+    return "UP" in (link.get("flags") or [])
+
+
+def unblocked_radios() -> list[str]:
+    """Which LOCKDOWN_RADIOS are on right now. If rfkill can't say, assume
+    all of them, so unlock never leaves a radio off without a reason."""
+    rc, out, _err = _run(["rfkill", "--json"])
+    try:
+        if rc != 0:
+            raise ValueError(out)
+        devices = json.loads(out)["rfkilldevices"]
+    except (ValueError, KeyError):
+        return list(LOCKDOWN_RADIOS)
+    on = {d.get("type") for d in devices if d.get("soft") == "unblocked"}
+    return [r for r in LOCKDOWN_RADIOS if RFKILL_TYPES[r] in on]
+
+
+def set_radios(action: str, radios: list[str], failures: dict) -> dict:
+    results = {}
+    for radio in radios:
+        rc, out, err = _run(["rfkill", action, radio])
+        results[radio] = f"{action}ed" if rc == 0 else f"failed: {err or out}"
+        if rc != 0:
+            failures[f"radio:{radio}"] = err or out or f"exit code {rc}"
+    return results
+
+
+def lockdown_policy_present(fc) -> bool:
+    return LOCKDOWN_POLICY_NAME in _config(fc).getPolicyNames()
+
+
+def is_locked_down(fc) -> bool:
+    return LOCKDOWN_STATE.exists() or lockdown_policy_present(fc)
+
+
+def refuse_if_locked_down(fc) -> None:
+    """apply/restore would loosen a lockdown piece by piece. Only unlock may."""
+    if is_locked_down(fc):
+        raise SkjoldrError("locked_down", "Lockdown is active: run `unlock` first")
+
+
+def save_lockdown_state(fc) -> None:
+    """Record what unlock has to put back, before anything is changed. Never
+    overwritten: a second lockdown would otherwise record the locked state."""
+    state = read_lockdown_state()
+    if state and state["firewall"]:
+        return
+    state = state or {
+        "skjoldr_lockdown_state": SNAPSHOT_SCHEMA,
+        "at": datetime.now(timezone.utc).isoformat(),
+        "links_up": [link["ifname"] for link in list_links() if link_is_up(link)],
+        "radios_on": unblocked_radios(),
+        "firewall": None,  # None: firewalld was unreachable, or locked by an older version
+    }
+    try:
+        # The policy goes in before any zone is touched, so without it the
+        # zones are still the original ones. With it, they are already locked.
+        if not lockdown_policy_present(fc):
+            state["firewall"] = {
+                "zones": [get_zone_data(fc, z, permanent=True) for z in get_active_zones(fc)],
+                "log_denied": fc.getLogDenied(),
+                "panic_mode": bool(fc.queryPanicMode()),
+            }
+    finally:
+        SNAPSHOT_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = LOCKDOWN_STATE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(state, indent=2))
+        tmp.replace(LOCKDOWN_STATE)
+
+
+def read_lockdown_state() -> dict | None:
+    if not LOCKDOWN_STATE.exists():
+        return None
+    try:
+        state = json.loads(LOCKDOWN_STATE.read_text())
+    except ValueError as e:
+        raise SkjoldrError(
+            "invalid_lockdown_state",
+            f"Still locked down: cannot read {LOCKDOWN_STATE} ({e}). Move that file aside "
+            "and run `unlock` again to restore from the Skjoldr auto-backup instead") from e
+    return state
+
+
 # ── Verb: lockdown ───────────────────────────────────────────────────────────
 
 def invoke_lockdown(fc) -> None:
     if dry_run:
-        up_links = [link.get("ifname") for link in list_links() if "UP" in (link.get("flags") or [])]
         write_ok({
             "dry_run": True,
             "planned_action": (
+                "firewalld panic mode (drops every packet, open connections and loopback included); "
                 "rfkill block on " + ", ".join(LOCKDOWN_RADIOS) + " (hardware radio kill); "
-                "best-effort `ip link set down` on every UP non-loopback interface; "
-                "firewall policy with ZERO outbound exceptions (no dns/https/ntp, unlike fortress)"
+                "firewall policy with ZERO outbound exceptions (no dns/https/ntp, unlike fortress); "
+                "best-effort `ip link set down` on every UP non-loopback interface"
             ),
-            "would_affect_interfaces": up_links,
+            "would_affect_interfaces": [link.get("ifname") for link in list_links() if link_is_up(link)],
         })
         return
 
-    pre_rfkill = _run(["rfkill", "list"])[1]
+    failures: dict[str, str] = {}
 
-    rfkill_results = {}
-    for radio in LOCKDOWN_RADIOS:
-        rc, out, err = _run(["rfkill", "block", radio])
-        rfkill_results[radio] = "blocked" if rc == 0 else f"failed: {err or out}"
+    def step(name: str, action) -> None:
+        # One broken layer must never stop the next one from being cut.
+        try:
+            action()
+        except Exception as e:  # noqa: BLE001 — recorded and reported below
+            failures[name] = str(e) or type(e).__name__
 
+    def panic_on() -> None:
+        if not fc.queryPanicMode():
+            fc.enablePanicMode()
+
+    def lock_zones() -> None:
+        for zone in get_active_zones(fc):
+            ensure_auto_backup(fc, zone)
+            data = get_zone_data(fc, zone)
+            apply_zone_settings(fc, zone, BLOCK_TARGET, [], [], [],
+                                 data["forward"], False, rich_rules=[])
+
+    def add_policy() -> None:
+        # No addService() calls, deliberately — zero exceptions, unlike
+        # fortress's dns/https/ntp. An existing fortress policy is left alone:
+        # this policy is evaluated first and drops everything, and unlock then
+        # returns the box to fortress, not to something looser.
+        cfg = _config(fc)
+        settings = fwclient.FirewallClientPolicySettings()
+        settings.setIngressZones(["HOST"])
+        settings.setEgressZones(["ANY"])
+        settings.setTarget(BLOCK_TARGET)
+        settings.setPriority(LOCKDOWN_POLICY_PRIORITY)
+        if LOCKDOWN_POLICY_NAME in cfg.getPolicyNames():
+            cfg.getPolicyByName(LOCKDOWN_POLICY_NAME).update(settings)
+        else:
+            cfg.addPolicy(LOCKDOWN_POLICY_NAME, settings)
+        fc.reload()
+
+    step("save_state", lambda: save_lockdown_state(fc))
+    step("panic_mode", panic_on)
+    rfkill_results = set_radios("block", LOCKDOWN_RADIOS, failures)
+    # One step, policy first: if it fails, the zones stay untouched, which is
+    # what save_lockdown_state and unlock rely on.
+    step("policy_and_zones", lambda: (add_policy(), lock_zones()))
+    step("log_denied", lambda: set_log_denied(fc, "all"))
+
+    # Not a failure when refused: without root it always is, and panic mode
+    # has already cut the traffic on that link.
     link_results = {}
     for link in list_links():
-        ifname = link.get("ifname")
-        if "UP" not in (link.get("flags") or []):
+        if not link_is_up(link):
             continue
+        ifname = link.get("ifname")
         rc, out, err = _run(["ip", "link", "set", ifname, "down"])
         link_results[ifname] = "down" if rc == 0 else f"failed (likely needs root): {err or out}"
 
-    for zone in get_active_zones(fc):
-        ensure_auto_backup(fc, zone)
-        data = get_zone_data(fc, zone)
-        apply_zone_settings(fc, zone, BLOCK_TARGET, [], [], [],
-                             data["forward"], False, rich_rules=[])
-    set_log_denied(fc, "all")
-
-    cfg = _config(fc)
-    settings = fwclient.FirewallClientPolicySettings()
-    settings.setIngressZones(["HOST"])
-    settings.setEgressZones(["ANY"])
-    settings.setTarget(BLOCK_TARGET)
-    # No addService() calls, deliberately — zero exceptions, unlike fortress's
-    # dns/https/ntp allowance. This is the whole point of this verb.
-    if LOCKDOWN_POLICY_NAME in cfg.getPolicyNames():
-        cfg.getPolicyByName(LOCKDOWN_POLICY_NAME).update(settings)
-    else:
-        cfg.addPolicy(LOCKDOWN_POLICY_NAME, settings)
-    fc.reload()
-
-    append_lockdown_log({
-        "event": "lockdown",
-        "at": datetime.now(timezone.utc).isoformat(),
-        "rfkill_before": pre_rfkill,
-        "rfkill_actions": rfkill_results,
-        "link_actions": link_results,
-    })
-
-    write_ok({
-        "locked_down": True,
+    result = {
+        "locked_down": not failures,
         "rfkill": rfkill_results,
         "links": link_results,
-        "note": "Radios are the primary hard stop (no process/port/protocol transmits through "
-                "a blocked radio); the zero-exception firewall policy is defense-in-depth in "
-                "case a radio gets unblocked by something else. Feneris keeps running — it "
-                "makes no outbound calls of its own. Run `unlock` (local-only, no network "
-                "needed) to reverse.",
-    })
+        "failures": failures,
+    }
+    step("event_log", lambda: append_lockdown_log({
+        "event": "lockdown", "at": datetime.now(timezone.utc).isoformat(), **result}))
+    result["locked_down"] = not failures
+
+    if failures:
+        raise SkjoldrError(
+            "lockdown_incomplete",
+            "Lockdown is only partly in place. Failed: "
+            + "; ".join(f"{k} ({v})" for k, v in failures.items()), result)
+    result["note"] = (
+        "Panic mode drops every packet, including connections that were already open. Radios "
+        "are off, and the zero-exception policy keeps outbound blocked after a reboot. Run "
+        "`unlock` (local-only, no network needed) to reverse.")
+    write_ok(result)
 
 
 # ── Verb: unlock ─────────────────────────────────────────────────────────────
@@ -734,50 +859,89 @@ def invoke_unlock(fc) -> None:
         write_ok({
             "dry_run": True,
             "planned_action": (
-                "rfkill unblock on " + ", ".join(LOCKDOWN_RADIOS) + "; `ip link set up` on every "
-                "interface; remove the lockdown policy object; restore firewall from Skjoldr's "
-                "auto-backup (same as apply --profile reset)"
+                "put the firewall back as it was just before lockdown (or from Skjoldr's "
+                "auto-backup if that was not recorded); remove the lockdown policy object; panic "
+                "mode off; bring up the links and unblock the radios that were on before"
             ),
         })
         return
 
-    rfkill_results = {}
-    for radio in LOCKDOWN_RADIOS:
-        rc, out, err = _run(["rfkill", "unblock", radio])
-        rfkill_results[radio] = "unblocked" if rc == 0 else f"failed: {err or out}"
+    if not is_locked_down(fc) and not fc.queryPanicMode():
+        raise SkjoldrError("not_locked_down", "No lockdown is active; nothing was changed")
 
-    link_results = {}
-    for link in list_links():
-        ifname = link.get("ifname")
-        rc, out, err = _run(["ip", "link", "set", ifname, "up"])
-        link_results[ifname] = "up" if rc == 0 else f"failed (likely needs root): {err or out}"
+    state = read_lockdown_state()
+    firewall = (state or {}).get("firewall")
+
+    # Firewall first, traffic last. If any of this raises, panic mode and the
+    # radios stay as they are and the state file is kept, so unlock can be rerun.
+    if firewall:
+        restored = {}
+        for z in firewall["zones"]:
+            apply_zone_settings(fc, z["name"], z["target"], z["services"],
+                                 [tuple(p.split("/")) for p in z["ports"]],
+                                 z["protocols"], z["forward"], z["masquerade"],
+                                 rich_rules=z["rich_rules"])
+            restored[z["name"]] = "pre_lockdown_state"
+        set_log_denied(fc, firewall["log_denied"])
+    elif lockdown_policy_present(fc):
+        restored = apply_reset_profile(fc)
+    else:
+        restored = {}  # no policy: lockdown never got as far as the zones
 
     cfg = _config(fc)
     if LOCKDOWN_POLICY_NAME in cfg.getPolicyNames():
         cfg.getPolicyByName(LOCKDOWN_POLICY_NAME).remove()
+    fc.reload()
+    if fc.queryPanicMode() and not (firewall and firewall["panic_mode"]):
+        fc.disablePanicMode()
 
-    restored = apply_reset_profile(fc)
+    failures: dict[str, str] = {}
+    links = {link.get("ifname"): link for link in list_links()}
+    link_results = {}
+    for ifname in (state["links_up"] if state else links):
+        if ifname not in links:
+            link_results[ifname] = "no longer present"
+        elif link_is_up(links[ifname]):
+            link_results[ifname] = "already up"
+        else:
+            rc, out, err = _run(["ip", "link", "set", ifname, "up"])
+            link_results[ifname] = "up" if rc == 0 else f"failed (likely needs root): {err or out}"
+            if rc != 0:
+                failures[f"link:{ifname}"] = err or out or f"exit code {rc}"
+    rfkill_results = set_radios("unblock", state["radios_on"] if state else LOCKDOWN_RADIOS, failures)
 
-    append_lockdown_log({
-        "event": "unlock",
-        "at": datetime.now(timezone.utc).isoformat(),
-        "rfkill_actions": rfkill_results,
-        "link_actions": link_results,
-    })
-
-    write_ok({
-        "unlocked": True,
+    result = {
+        "unlocked": not failures,
         "rfkill": rfkill_results,
         "links": link_results,
         "restored_from": restored,
-    })
+        "failures": failures,
+    }
+    append_lockdown_log({"event": "unlock", "at": datetime.now(timezone.utc).isoformat(), **result})
+    if failures:
+        raise SkjoldrError(
+            "unlock_incomplete",
+            "Firewall restored, but not everything came back (rerun `unlock`, as root for links). "
+            "Failed: " + "; ".join(f"{k} ({v})" for k, v in failures.items()), result)
+
+    if state:  # keep it as a receipt
+        ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
+        LOCKDOWN_STATE.rename(SNAPSHOT_DIR / f"lockdown-state-released-{ts}.json")
+    write_ok(result)
 
 
 # ── Dispatch ─────────────────────────────────────────────────────────────────
 
 def main() -> int:
     try:
-        fc = _client()
+        try:
+            fc = _client()
+        except Exception:
+            # A dead firewalld must not stop the radios and links being cut.
+            # Every firewall step then reports its own failure.
+            if verb != "lockdown":
+                raise
+            fc = None
         if verb == "status":
             invoke_status(fc)
         elif verb == "export":
@@ -796,7 +960,7 @@ def main() -> int:
             return 1
         return 0
     except SkjoldrError as e:
-        write_fail(e.error_code, e.message)
+        write_fail(e.error_code, e.message, e.data)
         return 1
     except Exception as e:  # noqa: BLE001 — mirrors the PS1's top-level catch-all
         write_fail("internal_error", str(e))
