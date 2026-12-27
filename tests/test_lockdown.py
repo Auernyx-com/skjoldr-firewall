@@ -12,6 +12,7 @@ if either is not in place.
 import json
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -22,7 +23,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve()
 FAKE_RFKILL = '''#!/usr/bin/env python3
-import json, os, sys
+import json, os, subprocess, sys
 p = os.environ["SANDBOX"] + "/radios.json"
 r = json.load(open(p)); a = sys.argv[1:]
 if a == ["--json"]:
@@ -31,11 +32,18 @@ elif a[0] in ("block", "unblock"):
     if os.environ.get("RFKILL_FAIL"): sys.exit("rfkill: permission denied")
     r[{"wifi": "wlan"}.get(a[1], a[1])] = a[0] + "ed"
     json.dump(r, open(p, "w"))
+    # Like the kernel: blocking wifi also takes the wifi link (w0) down.
+    # NM_UP plays NetworkManager, which raises it again after an unblock.
+    if a[1] == "wifi" and (a[0] == "block" or os.environ.get("NM_UP")):
+        subprocess.run([os.environ["REAL_IP"], "link", "set", "w0", "down" if a[0] == "block" else "up"])
 '''
 # Stands in for running without root: changing a link is refused.
 FAKE_IP = '''#!/bin/sh
 if [ -n "$IP_DENY" ] && [ "$1 $2" = "link set" ]; then
   echo "RTNETLINK answers: Operation not permitted" >&2; exit 2
+fi
+if [ "$*" = "link set w0 up" ] && grep -q '"wlan": "blocked"' "$SANDBOX/radios.json"; then
+  echo "RTNETLINK answers: Operation not possible due to RF-kill" >&2; exit 2
 fi
 exec %s "$@"
 '''
@@ -69,7 +77,7 @@ class Box:
         for name, body in (("rfkill", FAKE_RFKILL), ("ip", FAKE_IP % self.real_ip)):
             (r / "bin" / name).write_text(body)
             (r / "bin" / name).chmod(0o755)
-        os.environ.update(PATH=f"{r}/bin:{os.environ['PATH']}", SANDBOX=str(r),
+        os.environ.update(PATH=f"{r}/bin:{os.environ['PATH']}", SANDBOX=str(r), REAL_IP=self.real_ip,
                           DBUS_SYSTEM_BUS_ADDRESS=f"unix:path={r}/bus")
         self.radios(wlan="unblocked", bluetooth="unblocked")
         subprocess.run(["mount", "--bind", "/dev/null", "/dev/rfkill"], check=Path("/dev/rfkill").exists())
@@ -78,7 +86,7 @@ class Box:
         if links != ["lo"] or shutil.which("rfkill") != f"{r}/bin/rfkill":
             sys.exit("not isolated, refusing to run")
         for c in ("ip link set lo up", "ip link add d0 type dummy", "ip link set d0 up",
-                  "ip link add d1 type dummy"):
+                  "ip link add d1 type dummy", "ip link add w0 type dummy", "ip link set w0 up"):
             subprocess.run(c.split(), check=True)
         (r / "bus.conf").write_text(BUS % f"{r}/bus")
         (r / "etc/firewalld.conf").write_text(
@@ -87,6 +95,7 @@ class Box:
         self.wait(lambda: (r / "bus").exists(), "private D-Bus")
         self.firewalld()
         out("firewall-cmd", f"--zone={ZONE}", "--add-interface=d0")
+        out("firewall-cmd", f"--zone={ZONE}", "--add-interface=w0")
 
     def firewalld(self):
         self.fw = self.spawn("firewalld", "--nofork", "--nopid", "--system-config",
@@ -198,7 +207,7 @@ def open_connection_is_cut_without_root(b):
     check(r["links"]["v0"].startswith("failed"), "setup: link-down should have been refused")
     check(not talks(conn), "a connection opened before lockdown still works")
     check(not peer.reachable(), "a new connection got out during lockdown")
-    b.cli("unlock", IP_DENY="1")
+    b.cli("unlock", IP_DENY="1", NM_UP="1")
     check(peer.reachable(), "no traffic after unlock")
 
 
@@ -213,7 +222,7 @@ def policy_still_blocks_after_firewalld_restart(b):
     b.firewalld()
     check(out("firewall-cmd", "--query-panic") == "no", "setup: panic mode should be gone")
     check(not peer.reachable(), "traffic got out after a firewalld restart")
-    b.cli("unlock", IP_DENY="1")
+    b.cli("unlock", IP_DENY="1", NM_UP="1")
     check(peer.reachable(), "no traffic after unlock")
     check(b.firewall()[0] == before[0], "permanent zone not restored")
 
@@ -239,7 +248,7 @@ def fortress_comes_back_and_lockdown_wins_over_it(b):
     b.cli("lockdown", IP_DENY="1")
     out("firewall-cmd", "--panic-off")  # leave only the two policies
     check(not peer.reachable(), "fortress's https exception overrides lockdown")
-    b.cli("unlock", IP_DENY="1")
+    b.cli("unlock", IP_DENY="1", NM_UP="1")
     check(b.policies() == {"skjoldr-fortress"}, f"policies after unlock: {b.policies()}")
 
 
@@ -279,14 +288,16 @@ def firewalld_down_still_cuts_radios_and_links(b):
     b.fw.terminate()
     b.fw.wait()
     r = b.cli("lockdown", ok=False, error="lockdown_incomplete")
-    check("panic_mode" in r["failures"], f"firewall failure not reported: {r}")
+    check("firewalld" in r["failures"], f"firewall failure not reported: {r}")
     check(b.links_up() == set(), "a link is still up")
     check(set(b.radios().values()) == {"blocked"}, "a radio is still on")
+    b.cli("unlock", ok=False, error="firewalld_unavailable")
     b.firewalld()
     out("firewall-cmd", f"--zone={ZONE}", "--add-interface=d0")
+    out("firewall-cmd", f"--zone={ZONE}", "--add-interface=w0")
     b.cli("unlock")
     check(b.firewall() == fw, f"firewall changed:\n{fw}\n{b.firewall()}")
-    check(b.links_up() == {"d0"}, f"links: {b.links_up()}")
+    check(b.links_up() == {"d0", "w0"}, f"links: {b.links_up()}")
 
 
 def damaged_state_file_stays_locked(b):
@@ -301,7 +312,73 @@ def damaged_state_file_stays_locked(b):
     check(b.policies() == set() and out("firewall-cmd", "--query-panic") == "no", "still locked")
 
 
-SCENARIOS = [open_connection_is_cut_without_root, policy_still_blocks_after_firewalld_restart,
+def radios_go_off_before_firewalld_is_needed(b):
+    """A hung firewalld (or a password prompt) must not keep the radio on."""
+    b.like_citadel()
+    os.kill(b.fw.pid, signal.SIGSTOP)
+    p = b.spawn(sys.executable, str(b.root / "SkjoldrCLI.py"), "lockdown", "--json")
+    time.sleep(6)
+    check(set(b.radios().values()) == {"blocked"}, "radios still on while firewalld hangs")
+    check(b.links_up() == set(), "links still up while firewalld hangs")
+    os.kill(b.fw.pid, signal.SIGCONT)
+    p.wait(40)
+
+
+def failed_unlock_does_not_block_apply(b):
+    b.like_citadel()
+    b.cli("lockdown")
+    b.cli("unlock", ok=False, error="unlock_incomplete", RFKILL_FAIL="1")
+    check(not b.cli("status")["locked_down"], "firewall is open but status says locked down")
+    b.cli("apply", "--profile", "conservative")
+    fw = b.firewall()
+    b.cli("unlock")  # the rerun finishes the radios and leaves the firewall alone
+    check(b.radios()["wlan"] == "unblocked" and "w0" in b.links_up(), "radio or link not back")
+    check(b.firewall() == fw, "rerun changed the firewall")
+
+
+def unsaved_state_keeps_the_rules(b):
+    b.like_citadel()
+    # A directory in the way makes the state file impossible to write.
+    blocker = b.root / "skjoldr-snapshots/lockdown-state.tmp"
+    blocker.mkdir()
+    r = b.cli("lockdown", ok=False, error="lockdown_incomplete")
+    check("save_state" in r["failures"], f"failure not reported: {r}")
+    check(out("firewall-cmd", "--query-panic") == "yes", "traffic not cut")
+    check(PRINTER in b.firewall()[0], "rules wiped although they were not saved")
+    b.cli("unlock")
+    check(PRINTER in b.firewall()[0] and not b.policies(), "rules lost by unlock")
+
+
+def manual_panic_mode_is_not_a_lockdown(b):
+    b.radios(wlan="unblocked", bluetooth="blocked")
+    out("firewall-cmd", "--panic-on")
+    links = b.links_up()
+    b.cli("unlock", ok=False, error="not_locked_down")
+    check(b.radios()["bluetooth"] == "blocked" and b.links_up() == links, "unlock changed radios or links")
+
+
+def every_zone_is_closed_and_comes_back(b):
+    """w0 in its own zone, with the openings a plain zone reset would miss."""
+    b.cli("apply", "--profile", "conservative")
+    out("firewall-cmd", f"--zone={ZONE}", "--remove-interface=w0")
+    for perm in ([], ["--permanent"]):
+        for opt in ("--add-source-port=5000/udp", "--add-forward-port=port=80:proto=tcp:toport=8080"):
+            out("firewall-cmd", *perm, "--zone=work", opt)
+    out("firewall-cmd", "--zone=work", "--add-interface=w0")
+    show = ("firewall-cmd", "--permanent", "--zone=work", "--list-all")
+    before = out(*show)
+    check("5000" in before and "8080" in before, "setup: work zone")
+    b.cli("lockdown")
+    during = out(*show)
+    check("5000" not in during and "8080" not in during and "ssh" not in during, f"still open: {during}")
+    b.cli("unlock")
+    check(out(*show) == before, "work zone not restored")
+
+
+SCENARIOS = [radios_go_off_before_firewalld_is_needed, failed_unlock_does_not_block_apply,
+             unsaved_state_keeps_the_rules, manual_panic_mode_is_not_a_lockdown,
+             every_zone_is_closed_and_comes_back,
+             open_connection_is_cut_without_root, policy_still_blocks_after_firewalld_restart,
              unlock_restores_exactly_what_was_there, fortress_comes_back_and_lockdown_wins_over_it,
              only_unlock_opens, partial_lockdown_is_reported,
              firewalld_down_still_cuts_radios_and_links, damaged_state_file_stays_locked]

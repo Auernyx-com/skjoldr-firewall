@@ -2,7 +2,7 @@
 
 ## Unreleased
 - Fix (Linux): `lockdown` now cuts connections that were already open, using firewalld's panic mode. Before, on a cable without root, an open connection kept working while the command reported `locked_down: true`.
-- Fix (Linux): `lockdown` reports `lockdown_incomplete` with the failures instead of claiming success, applies every remaining layer when one fails, and still cuts radios and links when firewalld is not running.
+- Fix (Linux): `lockdown` reports `lockdown_incomplete` with the failures instead of claiming success, applies every remaining layer when one fails, and cuts radios and links first, so a stopped or hung firewalld cannot delay that. It also closes source-port and forward-port openings.
 - Fix (Linux): `unlock` restores the state from just before `lockdown` (custom rules, denied-packet logging, fortress if it was on). Before, it went back to the first-ever backup and turned logging off. Links and radios that were off stay off.
 - Change (Linux): `apply` and `restore` are refused with `locked_down` during a lockdown; `unlock` with no lockdown active returns `not_locked_down` and changes nothing.
 - Added (Linux): `status` reports `locked_down` and `panic_mode`; `tests/test_lockdown.py` tests all of this in an isolated sandbox.
