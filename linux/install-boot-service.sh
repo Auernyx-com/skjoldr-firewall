@@ -57,6 +57,9 @@ Type=oneshot
 User=root
 ProtectHome=yes
 ExecStart=/usr/bin/python3 -I $CLI apply --profile conservative --json
+# 3 = refused because a lockdown is active, which is correct. The refusal is in
+# the journal. Every other error still fails the unit.
+SuccessExitStatus=3
 
 [Install]
 WantedBy=multi-user.target
